@@ -25,7 +25,10 @@ region = "ap-south-1"
 stack_name = "internal-demo-dev"
 s3_prefix = "internal-demo-dev"
 region = "ap-south-1"
-resolve_s3 = true
+# This account's role cannot create buckets, so sam uses the deployment
+# bucket the account admins provisioned instead of --resolve-s3.
+s3_bucket = "okr-sam-artifacts-575228958582"
+resolve_s3 = false
 
 # The execution role has an explicit RoleName, so NAMED is required. The npm
 # scripts also pass this on the command line, which wins over this file.
@@ -40,10 +43,13 @@ disable_rollback = false
 
 image_repositories = []
 
+# PermissionsBoundaryArn: the account only allows iam:CreateRole when the
+# OKR-boundary policy is attached, so every role in the template carries it.
+#
 # ManageApiGatewayAccount=true: this stack owns the account-wide API Gateway
 # CloudWatch Logs role in ap-south-1. Leave it true. A *second* stack in the
 # same account and region must use false — only one can own that slot.
 #
 # ResetTokenSecret is deliberately absent — it has no template default and is
 # a secret, so this list alone cannot create a stack. Use `npm run deploy:env`.
-parameter_overrides = "ProjectName=\"internal-demo\" Environment=\"dev\" ApiStageName=\"v1\" CognitoUserPoolId=\"ap-south-1_2IovW5ez1\" CognitoUserPoolArn=\"arn:aws:cognito-idp:ap-south-1:575228958582:userpool/ap-south-1_2IovW5ez1\" CognitoUserPoolClientId=\"1mq07g6gh0i9s7cr8lpsta68t7\" CorsAllowOrigin=\"*\" LogRetentionInDays=\"1\" LogLevel=\"info\" ThrottlingRateLimit=\"50\" ThrottlingBurstLimit=\"100\" ManageApiGatewayAccount=\"true\""
+parameter_overrides = "ProjectName=\"internal-demo\" Environment=\"dev\" ApiStageName=\"v1\" CognitoUserPoolId=\"ap-south-1_2IovW5ez1\" CognitoUserPoolArn=\"arn:aws:cognito-idp:ap-south-1:575228958582:userpool/ap-south-1_2IovW5ez1\" CognitoUserPoolClientId=\"1mq07g6gh0i9s7cr8lpsta68t7\" CorsAllowOrigin=\"*\" LogRetentionInDays=\"1\" LogLevel=\"info\" ThrottlingRateLimit=\"50\" ThrottlingBurstLimit=\"100\" ManageApiGatewayAccount=\"true\" PermissionsBoundaryArn=\"arn:aws:iam::575228958582:policy/OKR-boundary\""

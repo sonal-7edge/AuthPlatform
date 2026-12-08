@@ -5,9 +5,9 @@ const {
     ConfirmSignUpCommand,
     ResendConfirmationCodeCommand,
     AdminInitiateAuthCommand,
+    AdminRespondToAuthChallengeCommand,
     AdminUserGlobalSignOutCommand,
     AdminGetUserCommand,
-    AdminConfirmSignUpCommand,
     AdminSetUserPasswordCommand,
     AdminDeleteUserCommand,
     ForgotPasswordCommand,
@@ -23,9 +23,10 @@ const cognitoClient = new CognitoIdentityProviderClient({
  * CognitoHelper class convention used elsewhere in this org so the calling
  * pattern is familiar across repos.
  *
- * Verification codes are Cognito's own: SignUp triggers the email, and
- * ConfirmSignUp spends the code. Nothing here composes or delivers a
- * message, which is why the service needs no SES or SNS access.
+ * Sign-up and password-reset codes are Cognito's own: SignUp triggers the
+ * message, and ConfirmSignUp spends the code. Sign-in OTPs are not — they
+ * belong to the CUSTOM_AUTH chain and are sent by create_auth_challenge.js
+ * through lib/notifier.js. Nothing in this class delivers a message.
  */
 class Cognito {
     constructor({
@@ -108,6 +109,47 @@ class Cognito {
                 PASSWORD: password,
                 SECRET_HASH: this.secretHash(username),
             },
+        })
+        return cognitoClient.send(command)
+    }
+
+    /**
+     * Starts the CUSTOM_AUTH chain (define/create/verify_auth_challenge
+     * triggers). `username` may be the email/phone alias; Cognito answers with
+     * the real username in ChallengeParameters.USERNAME, which every later
+     * respondToCustomChallenge call must use. The app client must allow
+     * ALLOW_CUSTOM_AUTH.
+     */
+    async initiateCustomAuth(username) {
+        const command = new AdminInitiateAuthCommand({
+            AuthFlow: 'CUSTOM_AUTH',
+            UserPoolId: this.user_pool_id,
+            ClientId: this.client_id,
+            AuthParameters: {
+                USERNAME: username,
+                SECRET_HASH: this.secretHash(username),
+            },
+        })
+        return cognitoClient.send(command)
+    }
+
+    /**
+     * Answers one CUSTOM_CHALLENGE round. `client_metadata` reaches the
+     * define/create/verify triggers as event.request.clientMetadata — it is
+     * how create_auth_challenge learns whether to text or email the code.
+     */
+    async respondToCustomChallenge({ username, session, answer, client_metadata }) {
+        const command = new AdminRespondToAuthChallengeCommand({
+            ChallengeName: 'CUSTOM_CHALLENGE',
+            UserPoolId: this.user_pool_id,
+            ClientId: this.client_id,
+            Session: session,
+            ChallengeResponses: {
+                USERNAME: username,
+                ANSWER: answer,
+                SECRET_HASH: this.secretHash(username),
+            },
+            ClientMetadata: client_metadata,
         })
         return cognitoClient.send(command)
     }
