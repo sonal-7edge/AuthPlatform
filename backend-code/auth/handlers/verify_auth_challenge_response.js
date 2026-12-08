@@ -1,4 +1,4 @@
-const Cognito = require('../lib/Cognito')
+const Cognito = require('../lib/cognito')
 const { ROUND, otpMatches } = require('../lib/otp')
 
 /**

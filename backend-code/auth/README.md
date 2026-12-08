@@ -76,7 +76,7 @@ Design points, against the reference (Zoodpay `Admin_Web`) and this repo's earli
   lockout and disabled-user rules in force. `sign_in.js` answers that round inside the same
   request, so the client never sees it.
 - **The `session` travels with the client** — an opaque base64url blob holding Cognito's Session
-  and the user's real Cognito username (`lib/signInSession.js`). The earlier attempt kept it in an
+  and the user's real Cognito username (`lib/sign_in_session.js`). The earlier attempt kept it in an
   in-memory `Map`, so `/auth/verify-otp` (a different Lambda) never found it. Nothing is stored
   server-side now.
 - **Retries reuse the same code** until it expires, as in the reference — a wrong guess does not
@@ -140,7 +140,7 @@ See `.env.example`: `AWS_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID`,
 `OTP_MAX_ATTEMPTS` (default 3), `OTP_FROM_EMAIL` and `SMS_SENDER_ID` (optional).
 
 Deployed, these come from `template.yaml` parameters. **`ResetTokenSecret` has no default and no
-empty fallback on purpose** — `lib/resetToken.js` passes it straight to `crypto.createHmac`, which
+empty fallback on purpose** — `lib/reset_token.js` passes it straight to `crypto.createHmac`, which
 throws `TypeError: The "key" argument must be of type string` on an unset value, and a shared
 default would let anyone forge a token that resets any account. Generate one with
 `openssl rand -base64 48` and pass it at deploy time:
@@ -195,7 +195,7 @@ Cognito's native `ConfirmForgotPassword` needs the new password at the same time
 but the `auth-client` contract splits "verify code" and "set new password" into two separate
 calls (`verify-reset-otp` then `reset-password`). Bridged by calling `ConfirmForgotPassword`
 with a throwaway random password inside `verify_reset_otp.js` (spends the code, proves it was
-correct), returning a signed short-lived `resetToken` (`lib/resetToken.js`, HMAC-SHA256 over
+correct), returning a signed short-lived `resetToken` (`lib/reset_token.js`, HMAC-SHA256 over
 `RESET_TOKEN_SECRET`), then `reset_password.js` uses `AdminSetUserPassword` with the real new
 password when called with that token.
 

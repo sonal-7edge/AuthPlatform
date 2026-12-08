@@ -1,5 +1,5 @@
 const { handler } = require('../../../handlers/sign_in')
-const { decodeSignInSession } = require('../../../lib/signInSession')
+const { decodeSignInSession } = require('../../../lib/sign_in_session')
 
 const EMAIL = 'ada@example.com'
 const PHONE = '+15551234567'

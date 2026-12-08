@@ -81,7 +81,7 @@ module.exports.handler = async (event, deps = {}) => {
         const target = pickChannel(event.request.userAttributes, event.request.clientMetadata?.channel)
         if (!target) {
             // Surfaces to the caller as UserLambdaValidationException, which
-            // handlerWrapper turns into a generic "could not send" error.
+            // handler_wrapper turns into a generic "could not send" error.
             throw new Error('User has no verified phone number or email to send a sign-in code to')
         }
 

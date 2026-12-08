@@ -1,6 +1,6 @@
 const { handler } = require('../../../handlers/verify_otp')
 const { usernameFor } = require('../../../lib/helpers')
-const { encodeSignInSession, decodeSignInSession } = require('../../../lib/signInSession')
+const { encodeSignInSession, decodeSignInSession } = require('../../../lib/sign_in_session')
 
 const EMAIL = 'ada@example.com'
 const OTP = '123456'

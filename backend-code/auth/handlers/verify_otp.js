@@ -1,6 +1,6 @@
-const Cognito = require('../lib/Cognito')
-const { withErrorHandling } = require('../lib/handlerWrapper')
-const { decodeSignInSession, encodeSignInSession } = require('../lib/signInSession')
+const Cognito = require('../lib/cognito')
+const { withErrorHandling } = require('../lib/handler_wrapper')
+const { decodeSignInSession, encodeSignInSession } = require('../lib/sign_in_session')
 const { ok, badRequest, unauthorized, response, parseBody, usernameFor, userFromIdToken } = require('../lib/helpers')
 
 /**

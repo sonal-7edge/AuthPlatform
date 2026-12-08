@@ -1,6 +1,6 @@
-const Cognito = require('../lib/Cognito')
-const { withErrorHandling } = require('../lib/handlerWrapper')
-const { encodeSignInSession } = require('../lib/signInSession')
+const Cognito = require('../lib/cognito')
+const { withErrorHandling } = require('../lib/handler_wrapper')
+const { encodeSignInSession } = require('../lib/sign_in_session')
 const { ok, badRequest, parseBody, resolveIdentifier } = require('../lib/helpers')
 
 /**
@@ -16,7 +16,10 @@ const { ok, badRequest, parseBody, resolveIdentifier } = require('../lib/helpers
  *
  * Both happen inside this one request, so the client never sees the password
  * round. A wrong password ends the chain and Cognito raises
- * NotAuthorizedException, which handlerWrapper maps to 401.
+ * NotAuthorizedException, which handler_wrapper maps to 401. An unconfirmed
+ * account raises UserNotConfirmedException, which handler_wrapper maps to 400
+ * "Account is not confirmed" — the client should send the user back through
+ * verify-otp.
  *
  * Phone-number login is the same request with `phone` instead of `email`:
  * the code is then texted rather than emailed. The client finishes with
