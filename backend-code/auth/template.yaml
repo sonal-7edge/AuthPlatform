@@ -2,8 +2,10 @@ AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >-
   AuthPlatform auth API — one Lambda + CloudWatch log group per route, behind
-  an API Gateway REST API. Verification codes are sent by Cognito itself, so
-  this stack needs no SES or SNS access.
+  an API Gateway REST API, plus the three Cognito CUSTOM_AUTH triggers
+  (define / create / verify auth challenge) behind password + OTP sign-in.
+  Sign-up and reset codes are sent by Cognito; sign-in OTPs are sent by the
+  create-auth-challenge trigger over SNS (SMS) and SES (email).
 
 # ===========================================================================
 # HOW TO ADD AN ENDPOINT
@@ -57,6 +59,15 @@ Metadata:
         Parameters:
           - ResetTokenSecret
           - ResetTokenTtlSeconds
+      - Label: { default: Sign-in OTP }
+        Parameters:
+          - OtpFromEmail
+          - OtpTtlSeconds
+          - OtpMaxAttempts
+          # SMS-DISABLED (email-only testing): - SmsSenderId
+      - Label: { default: Account guardrails }
+        Parameters:
+          - PermissionsBoundaryArn
       - Label: { default: Observability & limits }
         Parameters:
           - CorsAllowOrigin
@@ -125,6 +136,49 @@ Parameters:
     MaxValue: 3600
     Description: How long a resetToken stays valid between verify-reset-otp and reset-password.
 
+  # create_auth_challenge.js sends sign-in codes itself — Cognito's built-in
+  # sender cannot deliver a CUSTOM_AUTH challenge.
+  OtpFromEmail:
+    Type: String
+    Default: ""
+    Description: >-
+      Verified SES identity (address) that emails sign-in codes. Empty disables
+      email delivery — then only users with a verified phone number can sign in.
+
+  OtpTtlSeconds:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 900
+    Description: >-
+      How long a sign-in code stays valid. Cognito ends an unanswered sign-in
+      session after the app client's AuthSessionValidity (3 minutes by
+      default), so raise that too if this goes above it.
+
+  OtpMaxAttempts:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 5
+    Description: Wrong sign-in codes allowed before the user has to sign in again.
+
+  # SMS-DISABLED (email-only testing): re-enable this parameter with SMS sign-in codes.
+  # SmsSenderId:
+  #   Type: String
+  #   Default: ""
+  #   AllowedPattern: "^[a-zA-Z0-9]{0,11}$"
+  #   Description: Optional alphanumeric SMS sender id, where the destination country supports one.
+
+  # Some accounts only allow iam:CreateRole when a specific permissions
+  # boundary is attached (e.g. arn:aws:iam::<account>:policy/OKR-boundary).
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(arn:aws[a-zA-Z-]*:iam::[0-9]{12}:policy/.+)?$"
+    Description: >-
+      Managed policy ARN attached as the permissions boundary of every IAM role
+      this stack creates. Leave empty if the account does not require one.
+
   CorsAllowOrigin:
     Type: String
     Default: "*"
@@ -162,6 +216,9 @@ Parameters:
 
 Conditions:
   HasClientSecret: !Not [!Equals [!Ref CognitoClientSecret, ""]]
+  HasOtpFromEmail: !Not [!Equals [!Ref OtpFromEmail, ""]]
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, ""]]
+  # SMS-DISABLED (email-only testing): HasSmsSenderId: !Not [!Equals [!Ref SmsSenderId, ""]]
   ManageApiGatewayAccountSetting: !Equals [!Ref ManageApiGatewayAccount, "true"]
 
 # ---------------------------------------------------------------------------
@@ -190,6 +247,9 @@ Globals:
         # Read by lib/reset_token.js (verify_reset_otp.js / reset_password.js).
         RESET_TOKEN_SECRET: !Ref ResetTokenSecret
         RESET_TOKEN_TTL_SECONDS: !Ref ResetTokenTtlSeconds
+        # Read by lib/otp.js (the three challenge triggers).
+        OTP_TTL_SECONDS: !Ref OtpTtlSeconds
+        OTP_MAX_ATTEMPTS: !Ref OtpMaxAttempts
 
 Resources:
 
@@ -269,6 +329,7 @@ Resources:
     Condition: ManageApiGatewayAccountSetting
     Properties:
       RoleName: !Sub ${ProjectName}-${Environment}-apigw-logs-role
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -285,13 +346,14 @@ Resources:
       CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
 
   # =========================================================================
-  # IAM — one execution role shared by all fifteen functions
+  # IAM — one role for the API functions, one for the Cognito triggers
   # =========================================================================
 
   LambdaExecutionRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub ${ProjectName}-${Environment}-auth-lambda-role
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
       Description: Execution role shared by every auth function.
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -319,7 +381,8 @@ Resources:
                   - cognito-idp:SignUp                    # signup
                   - cognito-idp:ConfirmSignUp             # verify-otp
                   - cognito-idp:ResendConfirmationCode    # resend-otp
-                  - cognito-idp:AdminInitiateAuth         # signin, refresh, password re-check
+                  - cognito-idp:AdminInitiateAuth         # signin (CUSTOM_AUTH), refresh, password re-check
+                  - cognito-idp:AdminRespondToAuthChallenge  # signin password round, verify-otp
                   - cognito-idp:AdminGetUser
                   - cognito-idp:AdminUserGlobalSignOut    # logout
                   - cognito-idp:ForgotPassword            # forgot-password
@@ -328,6 +391,143 @@ Resources:
                   - cognito-idp:AdminDeleteUser           # delete-account
                 Resource: !Ref CognitoUserPoolArn
 
+
+  # Separate from LambdaExecutionRole so only the triggers can send SMS/email.
+  TriggerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-${Environment}-auth-trigger-role
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      Description: Execution role for the Cognito CUSTOM_AUTH challenge triggers.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: auth-trigger-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteFunctionLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-${Environment}-*-auth-challenge*:*
+              # verify_auth_challenge_response.js checks the password round.
+              - Sid: VerifyPassword
+                Effect: Allow
+                Action: cognito-idp:AdminInitiateAuth
+                Resource: !Ref CognitoUserPoolArn
+              # SMS-DISABLED (email-only testing): no sns:Publish while sign-in codes are email-only.
+              # Direct-to-phone SMS has no resource ARN to scope to, so "*" is
+              # the only value SNS accepts for it.
+              # - Sid: SendSmsOtp
+              #   Effect: Allow
+              #   Action: sns:Publish
+              #   Resource: "*"
+              - !If
+                - HasOtpFromEmail
+                - Sid: SendEmailOtp
+                  Effect: Allow
+                  Action: ses:SendEmail
+                  Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
+                  Condition:
+                    StringEquals:
+                      ses:FromAddress: !Ref OtpFromEmail
+                - !Ref AWS::NoValue
+
+  # =========================================================================
+  # COGNITO CUSTOM_AUTH TRIGGERS — invoked by the user pool, not API Gateway
+  #
+  # The pool is provisioned outside this stack, so it is NOT wired up here.
+  # Set the pool's LambdaConfig to the three *AuthChallengeFunctionArn
+  # outputs (DefineAuthChallenge / CreateAuthChallenge /
+  # VerifyAuthChallengeResponse), and give the app client
+  # ALLOW_CUSTOM_AUTH and ALLOW_ADMIN_USER_PASSWORD_AUTH. See README.
+  #
+  # Cognito waits at most 5 seconds for a trigger, hence the Timeout.
+  # =========================================================================
+
+  DefineAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-${Environment}-define-auth-challenge
+      RetentionInDays: !Ref LogRetentionInDays
+
+  DefineAuthChallengeFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DefineAuthChallengeLogGroup
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Environment}-define-auth-challenge
+      Description: CUSTOM_AUTH state machine — password round, then OTP rounds, then tokens
+      Handler: handlers/define_auth_challenge.handler
+      Role: !GetAtt TriggerExecutionRole.Arn
+      Timeout: 5
+
+  CreateAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-${Environment}-create-auth-challenge
+      RetentionInDays: !Ref LogRetentionInDays
+
+  CreateAuthChallengeFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: CreateAuthChallengeLogGroup
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Environment}-create-auth-challenge
+      Description: Builds each CUSTOM_AUTH round and sends the sign-in OTP by SMS or email
+      Handler: handlers/create_auth_challenge.handler
+      Role: !GetAtt TriggerExecutionRole.Arn
+      Timeout: 5
+      Environment:
+        Variables:
+          OTP_FROM_EMAIL: !Ref OtpFromEmail
+          # SMS-DISABLED (email-only testing): SMS_SENDER_ID: !If [HasSmsSenderId, !Ref SmsSenderId, !Ref AWS::NoValue]
+
+  VerifyAuthChallengeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-${Environment}-verify-auth-challenge
+      RetentionInDays: !Ref LogRetentionInDays
+
+  VerifyAuthChallengeFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: VerifyAuthChallengeLogGroup
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Environment}-verify-auth-challenge
+      Description: Checks the password round and the sign-in OTP
+      Handler: handlers/verify_auth_challenge_response.handler
+      Role: !GetAtt TriggerExecutionRole.Arn
+      Timeout: 5
+
+  # Lets the user pool — and only that pool — invoke the triggers.
+  DefineAuthChallengeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt DefineAuthChallengeFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !Ref CognitoUserPoolArn
+
+  CreateAuthChallengeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt CreateAuthChallengeFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !Ref CognitoUserPoolArn
+
+  VerifyAuthChallengeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt VerifyAuthChallengeFunction.Arn
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !Ref CognitoUserPoolArn
 
   # =========================================================================
   # ROUTES — public (no Auth block)
@@ -367,7 +567,7 @@ Resources:
     DependsOn: SigninLogGroup
     Properties:
       FunctionName: !Sub ${ProjectName}-${Environment}-signin
-      Description: Authenticate a user and start the OTP challenge
+      Description: Check the password and send the sign-in OTP (CUSTOM_AUTH)
       Handler: handlers/sign_in.handler
       Role: !GetAtt LambdaExecutionRole.Arn
       Events:
@@ -389,7 +589,7 @@ Resources:
     DependsOn: VerifyOtpLogGroup
     Properties:
       FunctionName: !Sub ${ProjectName}-${Environment}-verify-otp
-      Description: Complete the OTP round and return tokens
+      Description: Complete sign-in with the OTP, or confirm a new account
       Handler: handlers/verify_otp.handler
       Role: !GetAtt LambdaExecutionRole.Arn
       Events:
@@ -646,6 +846,18 @@ Outputs:
   ApiAccessLogGroupName:
     Description: CloudWatch log group receiving API Gateway access logs.
     Value: !Ref ApiAccessLogGroup
+
+  DefineAuthChallengeFunctionArn:
+    Description: Set as the user pool's DefineAuthChallenge trigger.
+    Value: !GetAtt DefineAuthChallengeFunction.Arn
+
+  CreateAuthChallengeFunctionArn:
+    Description: Set as the user pool's CreateAuthChallenge trigger.
+    Value: !GetAtt CreateAuthChallengeFunction.Arn
+
+  VerifyAuthChallengeFunctionArn:
+    Description: Set as the user pool's VerifyAuthChallengeResponse trigger.
+    Value: !GetAtt VerifyAuthChallengeFunction.Arn
 
   UsingClientSecret:
     Description: Whether SECRET_HASH will be computed (an app client secret was supplied).

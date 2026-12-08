@@ -17,7 +17,7 @@ backend-code/                   ← npm root: run every command from here
 ├── .lintstagedrc.json
 ├── samconfig.toml              committed: deploy settings, no secrets
 └── auth/
-    ├── template.yaml           the whole infrastructure — 12 functions, 13 log groups, 1 API, 1 IAM role
+    ├── template.yaml           the whole infrastructure — 12 route functions + 3 Cognito triggers, 16 log groups, 1 API, 2 IAM roles
     ├── handlers/               one Lambda handler per route
     ├── lib/                    Cognito wrapper, JWT verification, response helpers
     ├── utils/                  older response helpers, used by the not-yet-implemented stubs
@@ -67,8 +67,8 @@ npm to install dependencies, so a local Node older than 24 is fine for these pur
 | Route | Handler | Auth | Status |
 |---|---|---|---|
 | `POST /auth/signup` | `handlers/sign_up.js` | public | implemented — Cognito emails the code |
-| `POST /auth/verify-otp` | `handlers/verify_otp.js` | public | implemented — `ConfirmSignUp` |
-| `POST /auth/signin` | `handlers/sign_in.js` | public | implemented — returns tokens directly |
+| `POST /auth/signin` | `handlers/sign_in.js` | public | implemented — `CUSTOM_AUTH`: checks password, sends OTP, returns `session` |
+| `POST /auth/verify-otp` | `handlers/verify_otp.js` | public | implemented — `{otp,session}` finishes sign-in; `{identifier,otp}` → `ConfirmSignUp` |
 | `POST /auth/refresh` | `handlers/refresh_token.js` | public | implemented |
 | `POST /auth/logout` | `handlers/logout.js` | cognito | implemented |
 | `POST /auth/tokens` | `handlers/tokens.js` | public | 501 by design |
@@ -82,8 +82,12 @@ npm to install dependencies, so a local Node older than 24 is fine for these pur
 The snake_case handler filenames are historical; the kebab-case 501 scaffolds that used to sit
 alongside them have been deleted.
 
-There are no Cognito trigger functions. Verification codes are sent by Cognito itself, so the stack
-needs no SES or SNS permissions and nothing has to be wired into the pool's `LambdaConfig`.
+Three Cognito trigger functions back password + OTP sign-in — `DefineAuthChallengeFunction`,
+`CreateAuthChallengeFunction` and `VerifyAuthChallengeFunction`. They have no `Events`, run under
+their own `TriggerExecutionRole` (the only role allowed `sns:Publish` / `ses:SendEmail`), and each has
+an `AWS::Lambda::Permission` letting the user pool invoke it. The pool is not in this stack, so its
+`LambdaConfig` must be pointed at the three `*AuthChallengeFunctionArn` outputs separately — see the
+README. Sign-up and password-reset codes are still sent by Cognito itself.
 
 Once per stack: the shared `LambdaExecutionRole`, the API access log group, two
 `AWS::ApiGateway::GatewayResponse` resources (so 4XX/5XX raised by API Gateway itself still carry
@@ -193,7 +197,7 @@ response advertises only what's listed there.
 
 **Path parameter** — `Path: /auth/user/{id}`, read as `event.pathParameters.id`.
 
-**A Cognito trigger** (none today) — same as a route, but drop the whole `Events` block and add a
+**A Cognito trigger** (see the three `*AuthChallenge*` functions) — same as a route, but drop the whole `Events` block and add a
 permission so the pool may invoke it, then set its ARN in the pool's `LambdaConfig`:
 
 ```yaml
@@ -261,11 +265,11 @@ sam local generate-event apigateway aws-proxy --method POST --path auth/signin \
   | sam local invoke SigninFunction --event - --env-vars /tmp/auth-env.json
 
 # DefineAuthChallenge — pure logic, no AWS calls, expects challengeName CUSTOM_CHALLENGE back
-echo '{"request":{"session":[{"challengeResult":true,"challengeMetadata":"PASSWORD_VERIFIER"}]},"response":{}}' \
+echo '{"request":{"session":[{"challengeName":"CUSTOM_CHALLENGE","challengeResult":true,"challengeMetadata":"{\\"round\\":\\"PASSWORD\\"}"}]},"response":{}}' \
   | sam local invoke DefineAuthChallengeFunction --event -
 
-# VerifyAuthChallengeResponse, OTP round — otp_hash is sha256('123456'), also no AWS calls
-echo '{"userName":"ada@example.com","request":{"privateChallengeParameters":{"otp_hash":"8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92"},"challengeAnswer":"123456"},"response":{}}' \
+# VerifyAuthChallengeResponse, OTP round — otpHash is sha256('123456'), expiresAt far in the future
+echo '{"userName":"ada","request":{"privateChallengeParameters":{"round":"OTP","otpHash":"8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92","expiresAt":"9999999999999"},"challengeAnswer":"123456"},"response":{}}' \
   | sam local invoke VerifyAuthChallengeFunction --event -
 ```
 

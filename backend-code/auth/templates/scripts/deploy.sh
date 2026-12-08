@@ -52,6 +52,12 @@ done
 : "${ManageApiGatewayAccount:=false}"
 : "${CognitoClientSecret:=}"
 : "${ResetTokenTtlSeconds:=600}"
+: "${OtpFromEmail:=}"
+: "${OtpTtlSeconds:=300}"
+: "${OtpMaxAttempts:=3}"
+# SMS-DISABLED (email-only testing): : "${SmsSenderId:=}"
+: "${PermissionsBoundaryArn:=}"
+: "${DeploymentBucket:=}"
 
 # Region: .env wins, then the usual AWS variables, then the ARN itself.
 : "${AWS_REGION:=${AWS_DEFAULT_REGION:-}}"
@@ -86,9 +92,20 @@ fi
 [[ "$ARN_REGION" == "$AWS_REGION" ]] || \
     warn "pool ARN is in ${ARN_REGION} but deploying to ${AWS_REGION}"
 
+# Artifact bucket: an existing one from .env when the account doesn't let you
+# create buckets, otherwise let sam create and reuse its own managed bucket.
+# Never both — sam rejects --s3-bucket together with --resolve-s3.
+if [[ -n "$DeploymentBucket" ]]; then
+    S3_ARGS=(--s3-bucket "$DeploymentBucket")
+else
+    S3_ARGS=(--resolve-s3)
+fi
+
 step "stack ${C_BOLD}${STACK_NAME}${C_RESET} in ${AWS_REGION}"
 info "project     ${ProjectName} / ${Environment}"
 info "user pool   ${CognitoUserPoolId}"
+info "artifacts   ${DeploymentBucket:-sam-managed bucket (--resolve-s3)}"
+[[ -n "$PermissionsBoundaryArn" ]] && info "boundary    ${PermissionsBoundaryArn}"
 
 # ------------------------------------------------------------ destroy
 if ((DESTROY)); then
@@ -106,8 +123,11 @@ step "building"
 sam build -t template.yaml --cached --parallel
 
 step "deploying"
+# SMS-DISABLED (email-only testing): SmsSenderId="$SmsSenderId" is not passed
+# below while the template's SmsSenderId parameter is commented out.
 sam deploy \
     --stack-name "$STACK_NAME" \
+    "${S3_ARGS[@]}" \
     --s3-prefix "$STACK_NAME" \
     --region "$AWS_REGION" \
     --capabilities CAPABILITY_NAMED_IAM \
@@ -122,6 +142,10 @@ sam deploy \
         CognitoClientSecret="$CognitoClientSecret" \
         ResetTokenSecret="$RESET_TOKEN_SECRET" \
         ResetTokenTtlSeconds="$ResetTokenTtlSeconds" \
+        OtpFromEmail="$OtpFromEmail" \
+        OtpTtlSeconds="$OtpTtlSeconds" \
+        OtpMaxAttempts="$OtpMaxAttempts" \
+        PermissionsBoundaryArn="$PermissionsBoundaryArn" \
         CorsAllowOrigin="$CorsAllowOrigin" \
         LogRetentionInDays="$LogRetentionInDays" \
         LogLevel="$LogLevel" \

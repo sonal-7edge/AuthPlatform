@@ -18,8 +18,9 @@ version = 0.1
 # The execution role has an explicit RoleName, so NAMED is required.
 capabilities = "CAPABILITY_NAMED_IAM"
 
-# Let sam manage its own artifact bucket rather than requiring one up front.
-resolve_s3 = true
+# No resolve_s3 / s3_bucket here on purpose: scripts/deploy.sh passes
+# --s3-bucket when DeploymentBucket is set in .env, otherwise --resolve-s3.
+# Setting either here would clash with that (sam rejects both at once).
 
 # Prints the resource diff and waits for y/N. Set false for unattended CI.
 confirm_changeset = true
