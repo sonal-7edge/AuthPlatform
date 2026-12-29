@@ -53,13 +53,17 @@ export function generateCfnTemplate(config: AuthConfig): string {
 
   const mfaConfig = mfa.enabled ? (mfa.mode === 'required' ? 'ON' : 'OPTIONAL') : 'OFF';
 
-  const smsConfig =
-    mfa.enabled && mfa.methods.includes('sms')
-      ? `
+  // Cognito sends SMS both for SMS MFA and to verify phone numbers, and rejects a pool that
+  // auto-verifies phone_number without an SmsConfiguration.
+  const needsSmsRole =
+    (mfa.enabled && mfa.methods.includes('sms')) || autoVerifiedAttrs.includes('phone_number');
+
+  const smsConfig = needsSmsRole
+    ? `
       SmsConfiguration:
         ExternalId: !Sub '\${AWS::StackName}-sms-external-id'
         SnsCallerArn: !GetAtt CognitoSMSRole.Arn`
-      : '';
+    : '';
 
   const enabledMfas = mfa.enabled
     ? `\n      EnabledMfas:${mfa.methods.includes('totp') ? '\n        - SOFTWARE_TOKEN_MFA' : ''}${
@@ -71,12 +75,27 @@ export function generateCfnTemplate(config: AuthConfig): string {
 
   const appClientResources = appClients.map((client, i) => buildAppClient(client, i)).join('\n\n');
 
-  const smsRole =
-    mfa.enabled && mfa.methods.includes('sms')
-      ? `
+  const boundaryParameter = needsSmsRole
+    ? `
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional IAM policy ARN set as the permissions boundary of CognitoSMSRole. Needed in
+      accounts that only allow creating IAM roles that carry a boundary.
+
+Conditions:
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]`
+    : '';
+
+  // The trust policy is scoped to this pool from the start: some accounts forbid editing it later.
+  // Its ExternalId must match SmsConfiguration.ExternalId above.
+  const smsRole = needsSmsRole
+    ? `
   CognitoSMSRole:
     Type: AWS::IAM::Role
     Properties:
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -84,6 +103,9 @@ export function generateCfnTemplate(config: AuthConfig): string {
             Principal:
               Service: cognito-idp.amazonaws.com
             Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Sub '\${AWS::StackName}-sms-external-id'
       Policies:
         - PolicyName: CognitoSNSPolicy
           PolicyDocument:
@@ -92,7 +114,7 @@ export function generateCfnTemplate(config: AuthConfig): string {
               - Effect: Allow
                 Action: sns:publish
                 Resource: '*'`
-      : '';
+    : '';
 
   // A single app client is the common case, and also what the companion backend-code stack's
   // parameters (CognitoUserPoolClientId, CognitoClientSecret) expect by name — so it gets the
@@ -136,7 +158,7 @@ Parameters:
   Environment:
     Type: String
     Default: ${DEPLOY_ENVIRONMENTS[0]}
-    AllowedValues: [${DEPLOY_ENVIRONMENTS.join(', ')}]
+    AllowedValues: [${DEPLOY_ENVIRONMENTS.join(', ')}]${boundaryParameter}
 
 Resources:
   UserPool:

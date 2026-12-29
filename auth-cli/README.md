@@ -75,6 +75,8 @@ Exits with code `1` and prints validation errors if the answers fail validation.
 
 Once the template is written, you're asked whether to deploy it immediately. Answering yes prompts for a stack name and optional AWS profile, warns if no AWS credentials are exported in the current shell, and — after a final confirmation — runs `sam deploy` for you. Answering no just leaves the template on disk to deploy later with `auth deploy`.
 
+The deploy questions also ask whether to **deploy the auth API** too. Answer yes and one run provisions both: the Cognito stack, then the backend stack wired to it (see [`auth deploy-backend`](#auth-deploy-backend-file)).
+
 ### `auth add-client <file>`
 
 Adds one or more app clients to an existing `auth-config.yaml` or generated `cognito-template.yaml`, then (re)writes the CloudFormation template with the new client(s) included. Reuses the same "add another app client?" prompt loop as step 6 of the wizard.
@@ -103,6 +105,56 @@ auth deploy ./resources/auth/cognito-template.yaml -p my-profile -r us-east-1
 |---|---|
 | `-p, --profile <name>` | AWS CLI profile to use for credentials |
 | `-r, --region <region>` | AWS region to deploy into (defaults to the profile/env region) |
+| `-e, --environment <env>` | Stage for the template's `Environment` parameter (`dev`/`qa`/`pre-prod`/`prod`) |
+| `-b, --s3-bucket <name>` | Existing S3 bucket for deploy artifacts (env: `AUTH_CLI_S3_BUCKET`; default: SAM creates its own) |
+| `--permissions-boundary <arn>` | Permissions boundary for the IAM roles created (env: `AUTH_CLI_PERMISSIONS_BOUNDARY`) |
+| `--with-backend` | After the Cognito stack, also deploy the auth API (same as running `auth deploy-backend`) |
+
+### Restricted AWS accounts
+
+If your role can't create S3 buckets, or may only create IAM roles with a permissions boundary, `auth generate` asks for both when you deploy. To skip the questions, set these before running `generate`, `deploy` or `deploy-backend` (or pass `--s3-bucket` / `--permissions-boundary`):
+
+```bash
+export AUTH_CLI_S3_BUCKET=my-artifacts-bucket
+export AUTH_CLI_PERMISSIONS_BOUNDARY=arn:aws:iam::123456789012:policy/my-boundary
+```
+
+The boundary applies to the auth API's roles, and to the SMS role a Cognito template creates for phone sign-in or SMS MFA. Templates generated before the SMS role supported a boundary must be regenerated.
+
+### `auth deploy-backend [file]`
+
+Deploys the auth API (Lambda + API Gateway, from `backend-code/auth`) against a Cognito stack that is already deployed. The backend code ships inside this CLI, so nothing else needs installing.
+
+```bash
+auth deploy-backend                                   # uses resources/auth/cognito-template.yaml
+auth deploy-backend ./infra/cognito-template.yaml -e prod
+```
+
+What it does:
+
+1. Reads `UserPoolId`, `UserPoolArn`, the app client id and secret from the Cognito stack's outputs, so you never copy them by hand.
+2. Copies the backend into `<template dir>/backend/`, so everything lives in one folder:
+   ```
+   resources/auth/
+   ├── cognito-template.yaml   # Cognito stack  (<name>)
+   └── backend/                # auth API stack (<name>-api)
+       ├── .env                # written by the CLI — gitignored, holds secrets
+       ├── handlers/ lib/ utils/ template.yaml ...
+   ```
+   Files that already exist are never overwritten, so your edits to the handlers survive a redeploy.
+3. Writes `backend/.env`. It generates `RESET_TOKEN_SECRET` on the first run and keeps it afterwards. It also claims the API Gateway CloudWatch role only if the account has none yet. Cognito values are refreshed from the stack on every run.
+4. Runs `sam build` and `sam deploy` for stack `<cognito stack>-api` and prints `VITE_API_BASE_URL` for the frontend.
+
+To redeploy just the API later, run `npm run deploy:env` inside `backend/`. It reads the same `.env`.
+
+The backend signs users in with `ADMIN_USER_PASSWORD_AUTH`, so the app client must include **Admin Password Auth**. The command warns you if it doesn't.
+
+| Option | Description |
+|---|---|
+| `-s, --stack-name <name>` | Cognito stack name (default: the name saved in the template's metadata) |
+| `-p, --profile <name>` | AWS CLI profile to use for credentials |
+| `-r, --region <region>` | AWS region (default: the user pool's region) |
+| `-e, --environment <env>` | Stage (`dev`/`qa`/`pre-prod`/`prod`; default: the last one used, else `dev`) |
 
 ### `auth --help`
 

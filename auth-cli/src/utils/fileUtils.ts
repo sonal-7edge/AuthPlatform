@@ -2,7 +2,27 @@ import fs from 'fs';
 import path from 'path';
 import yaml from 'js-yaml';
 import { AuthConfig } from '../types';
-import { parseCfnYaml } from './cfnParser';
+
+// Every CloudFormation intrinsic cfnGenerator.ts emits, parsed into its long form so a generated
+// template can be read back in.
+const CFN_TAGS: Array<{ tag: string; kind: 'scalar' | 'sequence'; key: string }> = [
+  { tag: '!Ref', kind: 'scalar', key: 'Ref' },
+  { tag: '!Sub', kind: 'scalar', key: 'Fn::Sub' },
+  { tag: '!GetAtt', kind: 'scalar', key: 'Fn::GetAtt' },
+  { tag: '!If', kind: 'sequence', key: 'Fn::If' },
+  { tag: '!Not', kind: 'sequence', key: 'Fn::Not' },
+  { tag: '!Equals', kind: 'sequence', key: 'Fn::Equals' },
+];
+
+const CFN_SCHEMA = yaml.DEFAULT_SCHEMA.extend(
+  CFN_TAGS.map(
+    ({ tag, kind, key }) =>
+      new yaml.Type(tag, {
+        kind,
+        construct: (data: unknown): Record<string, unknown> => ({ [key]: data }),
+      }),
+  ),
+);
 
 export const DEFAULT_RESOURCE_DIR = 'resources/auth';
 
@@ -45,6 +65,6 @@ export function readYaml(filePath: string): unknown {
   }
   const content = fs.readFileSync(filePath, 'utf8');
   // CFN-aware so this can read back either a plain auth-config.yaml or a
-  // generated cognito-template.yaml (which uses !Sub/!Ref/!GetAtt tags).
-  return parseCfnYaml(content);
+  // generated cognito-template.yaml (which uses !Sub/!Ref/!If/... tags).
+  return yaml.load(content, { schema: CFN_SCHEMA });
 }

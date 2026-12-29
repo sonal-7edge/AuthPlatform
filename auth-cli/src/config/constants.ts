@@ -76,7 +76,16 @@ export const AUTH_FLOW_CHOICES: Array<{ name: string; value: AuthFlow }> = [
   { name: 'SRP Auth (recommended)', value: 'ALLOW_USER_SRP_AUTH' },
   { name: 'User/Password Auth', value: 'ALLOW_USER_PASSWORD_AUTH' },
   { name: 'Custom Auth (Lambda)', value: 'ALLOW_CUSTOM_AUTH' },
-  { name: 'Admin Password Auth', value: 'ALLOW_ADMIN_USER_PASSWORD_AUTH' },
+  {
+    name: 'Admin Password Auth (required by the auth API)',
+    value: 'ALLOW_ADMIN_USER_PASSWORD_AUTH',
+  },
+];
+
+// Admin Password Auth is preselected because the bundled auth API signs users in with it.
+export const DEFAULT_AUTH_FLOWS: AuthFlow[] = [
+  'ALLOW_USER_SRP_AUTH',
+  'ALLOW_ADMIN_USER_PASSWORD_AUTH',
 ];
 
 export const REFRESH_TOKEN_AUTH_FLOW: AuthFlow = 'ALLOW_REFRESH_TOKEN_AUTH';

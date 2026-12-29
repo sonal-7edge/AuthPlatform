@@ -11,7 +11,12 @@ import { generateCfnTemplate } from '../utils/cfnGenerator';
 import { cfnTemplateToAuthConfig, isCfnTemplate } from '../utils/cfnParser';
 import { logger } from '../utils/logger';
 import { requireAwsIdentity } from '../utils/awsIdentity';
-import { hasAwsCredentialsInEnv, runDeploy } from './deployCommand';
+import {
+  declaresPermissionsBoundary,
+  DeployOptions,
+  hasAwsCredentialsInEnv,
+  runDeploy,
+} from './deployCommand';
 import {
   CFN_OUTPUT_FILE,
   DEPLOY_ENVIRONMENT_CHOICES,
@@ -80,6 +85,10 @@ export function writeCfnOutput(config: AuthConfig, outputPath: string): void {
   );
 }
 
+interface GenerateOptions extends Pick<DeployOptions, 's3Bucket' | 'permissionsBoundary'> {
+  output?: string;
+}
+
 export function registerGenerateCommand(program: Command): void {
   program
     .command('generate')
@@ -88,7 +97,17 @@ export function registerGenerateCommand(program: Command): void {
       '-o, --output <file>',
       `Output path for the CloudFormation template (default: ${DEFAULT_RESOURCE_DIR}/${CFN_OUTPUT_FILE})`,
     )
-    .action(async (options: { output?: string }) => {
+    .option(
+      '--s3-bucket <name>',
+      'Existing S3 bucket for deploy artifacts (default: SAM creates its own)',
+      process.env.AUTH_CLI_S3_BUCKET,
+    )
+    .option(
+      '--permissions-boundary <arn>',
+      'Permissions boundary for the IAM roles these stacks create',
+      process.env.AUTH_CLI_PERMISSIONS_BOUNDARY,
+    )
+    .action(async (options: GenerateOptions) => {
       await requireAwsIdentity();
 
       const outputPath =
@@ -113,14 +132,20 @@ export function registerGenerateCommand(program: Command): void {
 
       writeCfnOutput(config, outputPath);
 
-      await promptDeploy(outputPath, config.poolName, config.region);
+      await promptDeploy(outputPath, config.poolName, config.region, options);
     });
 }
+
+export const validateBoundaryArn = (value: string): true | string =>
+  value === '' || /^arn:aws[a-zA-Z-]*:iam::(\d{12}|aws):policy\/.+$/.test(value)
+    ? true
+    : 'Enter a policy ARN like arn:aws:iam::123456789012:policy/name, or leave it empty';
 
 async function promptDeploy(
   templatePath: string,
   defaultStackName: string,
   defaultRegion: string,
+  options: GenerateOptions,
 ): Promise<void> {
   const { shouldDeploy } = await inquirer.prompt<{ shouldDeploy: boolean }>([
     {
@@ -144,9 +169,10 @@ async function promptDeploy(
     ]);
   }
 
-  const { stackName, environment } = await inquirer.prompt<{
+  const { stackName, environment, withBackend } = await inquirer.prompt<{
     stackName: string;
     environment: DeployEnvironment;
+    withBackend: boolean;
   }>([
     {
       type: 'input',
@@ -161,11 +187,42 @@ async function promptDeploy(
       choices: DEPLOY_ENVIRONMENT_CHOICES,
       default: DEPLOY_ENVIRONMENTS[0],
     },
+    {
+      type: 'input',
+      name: 'withBackend',
+      message: 'Also deploy the auth API (Lambda + API Gateway) wired to this user pool? (y/n)',
+      filter: filterYesNo,
+      validate: validateYesNo,
+      transformer: transformYesNo,
+    },
+  ]);
+
+  // Only asked when neither the flag nor its env var supplied a value.
+  const restricted = await inquirer.prompt<{ s3Bucket?: string; permissionsBoundary?: string }>([
+    {
+      type: 'input',
+      name: 's3Bucket',
+      message: 'Existing S3 bucket for deploy files (press Enter to let SAM create one):',
+      when: !options.s3Bucket,
+      filter: (value: string): string => value.trim(),
+    },
+    {
+      type: 'input',
+      name: 'permissionsBoundary',
+      message: 'IAM permissions boundary ARN (press Enter if your account does not need one):',
+      when:
+        (withBackend || declaresPermissionsBoundary(templatePath)) && !options.permissionsBoundary,
+      filter: (value: string): string => value.trim(),
+      validate: validateBoundaryArn,
+    },
   ]);
 
   await runDeploy(templatePath, {
     stackName,
     region: defaultRegion,
     environment,
+    withBackend,
+    s3Bucket: options.s3Bucket || restricted.s3Bucket,
+    permissionsBoundary: options.permissionsBoundary || restricted.permissionsBoundary,
   });
 }

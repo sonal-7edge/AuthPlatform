@@ -87,7 +87,9 @@ Parameters:
   Environment:
     Type: String
     Default: dev
-    AllowedValues: [dev, staging, prod]
+    # Superset of auth-cli's stages (dev/qa/pre-prod/prod), which deploys this stack
+    # with the same Environment as the Cognito pool it's wired to.
+    AllowedValues: [dev, qa, staging, pre-prod, prod]
     Description: Deployment environment.
 
   ApiStageName:

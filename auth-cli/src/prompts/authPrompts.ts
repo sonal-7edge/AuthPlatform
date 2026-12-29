@@ -3,6 +3,7 @@ import {
   AUTH_FLOW_CHOICES,
   AWS_REGION_CHOICES,
   CUSTOM_ATTRIBUTE_TYPE_CHOICES,
+  DEFAULT_AUTH_FLOWS,
   LAMBDA_TRIGGER_FIELDS,
   MFA_METHOD_CHOICES,
   MFA_MODE_CHOICES,
@@ -343,7 +344,7 @@ export async function collectAppClients(existing: AppClient[] = []): Promise<App
         name: 'authFlows',
         message: 'Auth flows (Refresh Token is always included):',
         choices: AUTH_FLOW_CHOICES,
-        default: ['ALLOW_USER_SRP_AUTH'],
+        default: DEFAULT_AUTH_FLOWS,
       },
       {
         type: 'input',

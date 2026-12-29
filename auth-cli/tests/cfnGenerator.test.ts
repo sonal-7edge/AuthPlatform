@@ -1,4 +1,9 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { generateCfnTemplate } from '../src/utils/cfnGenerator';
+import { cfnTemplateToAuthConfig } from '../src/utils/cfnParser';
+import { readYaml } from '../src/utils/fileUtils';
 import { AuthConfig } from '../src/types';
 
 const baseConfig: AuthConfig = {
@@ -171,5 +176,51 @@ describe('generateCfnTemplate()', () => {
     expect(template).toContain('AppClientmobileclientId:');
     expect(template).not.toContain('CognitoUserPoolClientId:');
     expect(template).not.toContain('CognitoClientSecret:');
+  });
+
+  describe('SMS role', () => {
+    const phoneTemplate = generateCfnTemplate({ ...baseConfig, signInOptions: ['phone'] });
+
+    it('is created for phone sign-in even when MFA is off', () => {
+      expect(phoneTemplate).toContain('- phone_number');
+      expect(phoneTemplate).toContain("MfaConfiguration: 'OFF'");
+      expect(phoneTemplate).toContain('SnsCallerArn: !GetAtt CognitoSMSRole.Arn');
+      expect(phoneTemplate).toContain('CognitoSMSRole:');
+    });
+
+    it('is locked to this pool and accepts a permissions boundary', () => {
+      expect(phoneTemplate).toContain(
+        "StringEquals:\n                sts:ExternalId: !Sub '${AWS::StackName}-sms-external-id'",
+      );
+      expect(phoneTemplate).toContain(
+        "ExternalId: !Sub '${AWS::StackName}-sms-external-id'\n        SnsCallerArn",
+      );
+      expect(phoneTemplate).toMatch(/^ {2}PermissionsBoundaryArn:/m);
+      expect(phoneTemplate).toContain(
+        "HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, '']]",
+      );
+      expect(phoneTemplate).toContain(
+        "PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref 'AWS::NoValue']",
+      );
+    });
+
+    it('is left out for email-only sign-in with MFA off', () => {
+      const template = generateCfnTemplate(baseConfig);
+      expect(template).not.toContain('CognitoSMSRole');
+      expect(template).not.toContain('SmsConfiguration');
+      expect(template).not.toContain('PermissionsBoundaryArn');
+      expect(template).not.toContain('Conditions:');
+    });
+
+    it('can be read back from disk, as add-client and deploy do', () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-cli-test-'));
+      try {
+        const file = path.join(dir, 'template.yaml');
+        fs.writeFileSync(file, phoneTemplate, 'utf8');
+        expect(cfnTemplateToAuthConfig(readYaml(file)).signInOptions).toEqual(['phone']);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 });
