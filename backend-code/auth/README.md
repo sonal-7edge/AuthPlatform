@@ -1,7 +1,7 @@
 # auth
 
-Reusable AWS Lambda functions for common backend auth flows — Sign Up, Sign In, OTP,
-Logout and Token Refresh — backed by Amazon Cognito. Framework/IaC-agnostic: every handler
+Reusable AWS Lambda functions for common backend auth flows — Sign Up, Sign In (password + OTP,
+by email or phone number), Logout and Token Refresh — backed by Amazon Cognito. Framework/IaC-agnostic: every handler
 is a plain `exports.handler = async (event) => {...}`, so you wire it into API Gateway /
 Cognito Lambda triggers with whatever tooling you already use (Serverless Framework, SAM,
 CDK, Terraform...).
@@ -17,8 +17,9 @@ auth/
 | Endpoint | Handler | Request body | Response |
 |---|---|---|---|
 | `/auth/signup` | `handlers/sign_up.js` | `{firstName,lastName,email\|phone,password}` | `{message}` |
-| `/auth/verify-otp` | `handlers/verify_otp.js` | `{identifier,otp}` | `{message}` |
-| `/auth/signin` | `handlers/sign_in.js` | `{email\|phone,password}` | `{idToken,refreshToken,user}` |
+| `/auth/signin` | `handlers/sign_in.js` | `{email\|phone,password}` | `{message,challenge,session,channel,destination,codeLength,attemptsRemaining}` |
+| `/auth/verify-otp` (sign-in) | `handlers/verify_otp.js` | `{otp,session}` | `{idToken,refreshToken,user}` |
+| `/auth/verify-otp` (sign-up) | `handlers/verify_otp.js` | `{identifier,otp}` | `{message}` |
 | `/auth/logout` | `handlers/logout.js` | `Authorization: Bearer <idToken>` | `{message}` |
 | `/auth/refresh` | `handlers/refresh_token.js` | `{refreshToken}` | `{idToken,refreshToken}` |
 | `/auth/resend-otp` | `handlers/resend-otp.js` | `{identifier}` | `{message}` |
@@ -31,65 +32,112 @@ auth/
 
 Every route above is routed to the handler named in the table — there are no 501 stubs left.
 
-⚠️ **This differs from the `auth-client` contract** (`auth-client/src/core/constants.js` on branch
-`CNE-444-...`), which expects `signin` to return `{message}` and `verify-otp` to return the tokens.
-Verification codes are now sent by Cognito itself rather than by this service, and Cognito only sends
-its own messages — which means sign-up verification and sign-in are separate operations and there is
-no OTP round on sign-in. The frontend needs updating to match: `signin` yields tokens directly, and
-`verify-otp` only confirms a new account.
+Plus three **Cognito triggers** (not HTTP routes) that drive sign-in:
 
-## How verification works
+| Trigger | Handler |
+|---|---|
+| DefineAuthChallenge | `handlers/define_auth_challenge.js` |
+| CreateAuthChallenge | `handlers/create_auth_challenge.js` |
+| VerifyAuthChallengeResponse | `handlers/verify_auth_challenge_response.js` |
 
-Cognito owns the code end to end — this service never generates, stores or sends one.
+⚠️ **`auth-client` needs a matching change.** `signin` now returns an OTP challenge, not tokens,
+and the client must send the returned `session` back to `verify-otp` with the code. On a wrong
+code `verify-otp` answers 400 with a **new** `session` — the old one is spent.
 
-1. `POST /auth/signup` calls `SignUp` and stops there, leaving the user **UNCONFIRMED**. That is
-   what makes Cognito send its own verification code, using the user pool's message configuration
-   (its default sender needs no SES setup).
-2. `POST /auth/verify-otp` calls `ConfirmSignUp` with that code, moving the user to **CONFIRMED**.
-   It returns `{message}` and no tokens: confirming an account is not authenticating, and the
-   request carries no password to authenticate with.
-3. `POST /auth/signin` calls `AdminInitiateAuth` with `ADMIN_USER_PASSWORD_AUTH` and gets tokens
-   back on the first call. No second step, no OTP, nothing carried between requests.
+## How sign-in works — password + OTP (Cognito `CUSTOM_AUTH`)
 
-The previous design used a Cognito `CUSTOM_AUTH` challenge chain with three trigger Lambdas that
-generated the OTP and delivered it over SES/SNS. It was replaced because Cognito's built-in sender
-cannot deliver a custom-auth challenge — only messages Cognito composes itself — so that design
-required a verified SES identity to work at all. Dropping it removed three Lambda functions,
-`lib/notifier.js`, `lib/otpChallenge.js`, `lib/challengeSessionStore.js`, the SES and SNS IAM grants,
-and two SDK dependencies.
+Phone-number login and email login are the same flow; the identifier decides where the code goes.
 
-It also removed a bug that made the old flow unusable when deployed: the pending-challenge `Session`
-lived in a module-level `Map`, so `/auth/verify-otp` — a different Lambda from `/auth/signin` — never
-saw what was written and always answered *"No pending verification for this identifier"*. There is no
-cross-request state left to share.
+```
+POST /auth/signin {phone|email, password}
+  AdminInitiateAuth(CUSTOM_AUTH, USERNAME=<alias>)
+    define  -> CUSTOM_CHALLENGE           (PASSWORD round)
+    create  -> {step: PASSWORD}
+  AdminRespondToAuthChallenge(ANSWER=<password>, ClientMetadata={channel: sms|email})
+    verify  -> AdminInitiateAuth(ADMIN_USER_PASSWORD_AUTH) checks the password
+    define  -> wrong: fail (401)  |  right: CUSTOM_CHALLENGE (OTP round)
+    create  -> generate code, send by SNS (sms) or SES (email), keep only its hash
+  <- 200 {challenge: "OTP", session, channel, destination: "+1******4567", attemptsRemaining}
 
-**Cost of the change:** sign-in has no second factor. If you want one, Cognito's own MFA
-(`set-user-pool-mfa-config`) is the place to add it rather than a hand-rolled challenge chain — note
-that email MFA needs the Essentials tier and, as far as I can tell, an SES configuration.
+POST /auth/verify-otp {otp, session}
+  AdminRespondToAuthChallenge(ANSWER=<otp>)
+    verify  -> hash matches and not expired?
+    define  -> right: issue tokens  |  wrong & attempts left: retry  |  else: fail
+  <- 200 {idToken, refreshToken, user}
+  <- 400 {message, session: <new>, attemptsRemaining}       wrong code, try again
+  <- 401                                                    attempts used up / code expired
+```
+
+Design points, against the reference (Zoodpay `Admin_Web`) and this repo's earlier attempt:
+
+- **The password round is a `CUSTOM_CHALLENGE`**, not SRP → `PASSWORD_VERIFIER` as in the
+  reference. This service authenticates server-side, so there is no client SRP exchange; the
+  verify trigger checks the password with `ADMIN_USER_PASSWORD_AUTH`, which keeps the pool's
+  lockout and disabled-user rules in force. `sign_in.js` answers that round inside the same
+  request, so the client never sees it.
+- **The `session` travels with the client** — an opaque base64url blob holding Cognito's Session
+  and the user's real Cognito username (`lib/sign_in_session.js`). The earlier attempt kept it in an
+  in-memory `Map`, so `/auth/verify-otp` (a different Lambda) never found it. Nothing is stored
+  server-side now.
+- **Retries reuse the same code** until it expires, as in the reference — a wrong guess does not
+  send another SMS. Signing in again sends a fresh one. After `OTP_MAX_ATTEMPTS` wrong codes, or
+  once `OTP_TTL_SECONDS` passes, `define` ends the chain and the user signs in again.
+- **Only the code's SHA-256 hash is kept** (in `privateChallengeParameters` / `challengeMetadata`),
+  compared in constant time. The reference stored the plaintext code.
+- **No bypass code.** The reference accepted a fixed `999999` when `DEBUG=true`.
+- **Codes go only to verified destinations.** A user who signed in by phone is texted; by email,
+  emailed. If that attribute isn't verified, the other verified one is used; if neither is,
+  sign-in fails with 500 *"Could not send the verification code"*.
+
+Why the service sends the code itself: Cognito's built-in sender only delivers messages Cognito
+composes (sign-up and reset codes). A custom challenge is ours, so `create_auth_challenge.js`
+delivers it through `lib/notifier.js` — SNS for SMS, SES for email.
+
+## How sign-up verification works
+
+Cognito owns the sign-up code end to end — this service never generates, stores or sends it.
+
+1. `POST /auth/signup` calls `SignUp` and stops there, leaving the user **UNCONFIRMED**, which makes
+   Cognito send its own verification code.
+2. `POST /auth/verify-otp {identifier, otp}` (no `session`) calls `ConfirmSignUp`, moving the user
+   to **CONFIRMED**. It returns `{message}` and no tokens; the client then signs in.
 
 ## Required Cognito configuration (provisioning is a separate concern — see CNE-442)
 
 This package assumes a User Pool + App Client already exist with:
 
-- Explicit auth flows: `ALLOW_ADMIN_USER_PASSWORD_AUTH` and `ALLOW_REFRESH_TOKEN_AUTH`. No
-  `ALLOW_CUSTOM_AUTH` — nothing here uses a challenge chain any more. A client missing
-  `ALLOW_ADMIN_USER_PASSWORD_AUTH` fails sign-in with
+- Explicit auth flows: **`ALLOW_CUSTOM_AUTH`** (sign-in), `ALLOW_ADMIN_USER_PASSWORD_AUTH`
+  (password check in the verify trigger, change-password, delete-account) and
+  `ALLOW_REFRESH_TOKEN_AUTH`. A missing flow fails with
   `InvalidParameterException: Auth flow not enabled for this client`.
-- **No Lambda triggers.** The pool needs none; `LambdaConfig` can be empty.
-- `email` and/or `phone_number` under `AutoVerifiedAttributes`, or `SignUp` succeeds and Cognito
-  sends no verification code at all.
-- IAM execution role for every handler in this package needs `cognito-idp:AdminInitiateAuth`,
-  `cognito-idp:AdminConfirmSignUp`, `cognito-idp:AdminUserGlobalSignOut`,
-  `cognito-idp:AdminGetUser`, `cognito-idp:AdminSetUserPassword`, `cognito-idp:AdminDeleteUser`
-  scoped to the pool. No SES or SNS grants: every message is composed and sent by Cognito
-  itself, never by this service.
+- **Lambda triggers** set to this stack's outputs: `DefineAuthChallenge` →
+  `DefineAuthChallengeFunctionArn`, `CreateAuthChallenge` → `CreateAuthChallengeFunctionArn`,
+  `VerifyAuthChallengeResponse` → `VerifyAuthChallengeFunctionArn`. The pool lives outside this
+  stack, so set these in the pool's own template (`LambdaConfig`). Avoid
+  `aws cognito-idp update-user-pool --lambda-config ...` on its own: that call resets every
+  setting you don't pass.
+- `email` and/or `phone_number` under `AutoVerifiedAttributes` and as alias attributes, so users
+  can sign in with either and the attribute is verified at sign-up.
+- Optional: the app client's `AuthSessionValidity` (default 3 minutes) bounds how long a user has
+  to type the code. Raise it if `OtpTtlSeconds` is longer.
+
+Delivery prerequisites:
+
+- **SMS:** the account must be out of the SNS SMS sandbox to text unverified numbers, with a
+  spend limit high enough for your volume. Some countries also require a registered sender id.
+- **Email:** `OtpFromEmail` must be a verified SES identity, and SES must be out of its sandbox to
+  email unverified recipients. Leave `OtpFromEmail` empty to disable email codes.
+
+IAM is in `template.yaml`: the API functions share one role (Cognito admin calls only), and the
+three triggers get a separate role with `cognito-idp:AdminInitiateAuth`, `sns:Publish`, and
+`ses:SendEmail` restricted to `OtpFromEmail`.
 
 ## Environment variables
 
 See `.env.example`: `AWS_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID`,
 `COGNITO_CLIENT_SECRET` (optional), `RESET_TOKEN_SECRET` (required — signs the forgot-password
-`resetToken`), `RESET_TOKEN_TTL_SECONDS`. Nothing configures OTP delivery or expiry: those are
-Cognito's, set on the user pool.
+`resetToken`), `RESET_TOKEN_TTL_SECONDS`, and for sign-in OTPs `OTP_TTL_SECONDS` (default 300),
+`OTP_MAX_ATTEMPTS` (default 3), `OTP_FROM_EMAIL` and `SMS_SENDER_ID` (optional).
 
 Deployed, these come from `template.yaml` parameters. **`ResetTokenSecret` has no default and no
 empty fallback on purpose** — `lib/reset_token.js` passes it straight to `crypto.createHmac`, which
@@ -216,6 +264,20 @@ committing what it wrote:
 Note the guided prompt for `CognitoClientSecret` is a hidden `getpass` field — a paste doesn't echo,
 which looks like it failed. Press Enter to skip it; most app clients have no secret.
 
+### Restricted accounts (no bucket creation, mandatory permissions boundary)
+
+Some accounts give you a role that cannot create S3 buckets and can only create IAM roles that
+carry a specific permissions boundary. Two `.env` settings cover that:
+
+```bash
+DeploymentBucket=okr-sam-artifacts-575228958582            # existing bucket, replaces --resolve-s3
+PermissionsBoundaryArn=arn:aws:iam::575228958582:policy/OKR-boundary
+```
+
+`scripts/deploy.sh` then passes `--s3-bucket` instead of `--resolve-s3` (sam rejects both together,
+so don't set `resolve_s3` in `samconfig.toml`), and every IAM role in `template.yaml` gets the
+boundary. Don't use `sam deploy --guided` on such an account: it tries to create sam's own bucket.
+
 ### Deploying a second stack
 
 `samconfig.toml` points at one account, one pool, one stack. For a second environment, override just
@@ -256,7 +318,9 @@ parameter overrides so the stack creates API Gateway's account-wide CloudWatch L
 the stage's access logging fails at create time. See
 [docs/api-infrastructure.md](docs/api-infrastructure.md#5-deploying).
 
-Nothing needs attaching to the user pool — this stack creates no Cognito triggers.
+After the first deploy, attach the three challenge triggers to the user pool (see
+[Required Cognito configuration](#required-cognito-configuration-provisioning-is-a-separate-concern--see-cne-442))
+— until then `/auth/signin` fails, because `CUSTOM_AUTH` has no triggers to run.
 
 ### Testing it
 
@@ -283,5 +347,5 @@ sam logs --stack-name authplatform-dev-auth --name SignupFunction --tail
 Copy two blocks in `template.yaml` and change five values. Full walkthrough:
 [docs/api-infrastructure.md §3](docs/api-infrastructure.md#3-adding-an-endpoint).
 
-Each handler is independent — no state is carried between requests — so nothing here depends on two
-Lambdas sharing memory.
+Each handler is independent — the only state carried between requests is the sign-in `session`,
+which the client holds — so nothing here depends on two Lambdas sharing memory.

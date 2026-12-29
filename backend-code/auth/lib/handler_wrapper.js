@@ -16,6 +16,11 @@ function notAuthorizedMessage(error) {
     if (/refresh token/i.test(detail)) {
         return 'Session has expired, please sign in again'
     }
+    // A sign-in session left open past Cognito's limit (3 minutes by default,
+    // the app client's AuthSessionValidity), or replayed after it was used.
+    if (/session/i.test(detail)) {
+        return 'Sign-in session has expired, please sign in again'
+    }
     if (/user is disabled/i.test(detail)) {
         return 'This account has been disabled'
     }
@@ -41,6 +46,10 @@ const COGNITO_ERROR_RESPONSES = {
     TooManyRequestsException: () => badRequest('Too many attempts, please try again later'),
     TooManyFailedAttemptsException: () => badRequest('Too many attempts, please try again later'),
     UserNotConfirmedException: () => badRequest('Account is not confirmed'),
+    // A Cognito trigger threw — in practice create_auth_challenge failing to
+    // deliver the sign-in code (no verified destination, SES/SNS error). The
+    // trigger's own message can name internals, so it is not passed on.
+    UserLambdaValidationException: () => serverError('Could not send the verification code, please try again'),
 }
 
 /**

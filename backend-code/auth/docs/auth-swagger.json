@@ -49,52 +49,109 @@
     },
     "/auth/signin": {
       "post": {
-        "tags": ["Sign Up & Sign In"],
-        "summary": "Sign in with a password and receive tokens",
-        "description": "Single-step password authentication via AdminInitiateAuth (ADMIN_USER_PASSWORD_AUTH). There is no OTP round on sign-in and no state carried between requests — tokens come back on this call. An account that has not completed POST /auth/verify-otp returns 400 \"Account is not confirmed\".",
+        "tags": [
+          "Sign Up & Sign In"
+        ],
+        "summary": "Sign in with email or phone + password; sends a one-time code",
+        "description": "Step one of password + OTP sign-in on Cognito CUSTOM_AUTH. Checks the password (verify-auth-challenge trigger) and sends a 6-digit code — by SMS when signing in with `phone`, by email with `email` (create-auth-challenge trigger). Returns no tokens; finish with POST /auth/verify-otp {otp, session}. Wrong password or unknown user: 401. Unconfirmed account: 400 \"Account is not confirmed\". Code could not be delivered: 500.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/SignInRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/SignInRequest"
+              }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Authenticated — tokens issued",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SignInResponse" } } }
+            "description": "Password accepted — code sent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInChallengeResponse"
+                }
+              }
+            }
           },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "404": { "$ref": "#/components/responses/NotFound" },
-          "500": { "$ref": "#/components/responses/ServerError" }
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          }
         }
       }
     },
     "/auth/verify-otp": {
       "post": {
-        "tags": ["OTP"],
-        "summary": "Confirm a new account with the code Cognito sent at sign-up",
-        "description": "Spends the verification code Cognito emailed or texted during POST /auth/signup (ConfirmSignUp), moving the user from UNCONFIRMED to CONFIRMED. Returns no tokens: confirming an account is not authenticating, and this request carries no password. The client calls POST /auth/signin afterwards.",
+        "tags": [
+          "OTP"
+        ],
+        "summary": "Finish sign-in with the one-time code, or confirm a new account",
+        "description": "Two flows, selected by `session`. **Sign-in** {otp, session}: answers the CUSTOM_AUTH OTP round; 200 returns tokens; a wrong code with attempts left returns 400 with a new `session` and `attemptsRemaining`; once attempts are used up, the code has expired (default 5 min) or the session has expired, 401 — sign in again. **Sign-up confirmation** {identifier, otp}: ConfirmSignUp, 200 {message}, no tokens.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
-              "schema": { "$ref": "#/components/schemas/VerifyOtpRequest" }
+              "schema": {
+                "$ref": "#/components/schemas/VerifyOtpRequest"
+              }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Account confirmed — sign in next",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MessageResponse" } } }
+            "description": "Sign-in: tokens issued. Sign-up: account confirmed (MessageResponse).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SignInResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessageResponse"
+                    }
+                  ]
+                }
+              }
+            }
           },
           "400": {
-            "description": "Incorrect or expired code, malformed request, or an account that is already confirmed",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+            "description": "Sign-in: wrong code, retry with the new session (OtpRetryResponse). Otherwise: malformed request, invalid session, or incorrect/expired sign-up code.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/OtpRetryResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ErrorResponse"
+                    }
+                  ]
+                }
+              }
+            }
           },
-          "500": { "$ref": "#/components/responses/ServerError" }
+          "401": {
+            "description": "Sign-in only: too many wrong codes, code expired, or sign-in session expired — sign in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          }
         }
       }
     },
@@ -376,10 +433,23 @@
       },
       "VerifyOtpRequest": {
         "type": "object",
-        "required": ["identifier", "otp"],
+        "required": [
+          "otp"
+        ],
+        "description": "Sign-in: send `otp` + `session` (from POST /auth/signin). Sign-up confirmation: send `otp` + `identifier`.",
         "properties": {
-          "identifier": { "type": "string", "description": "The email or phone used to sign up/in" },
-          "otp": { "type": "string", "example": "123456" }
+          "otp": {
+            "type": "string",
+            "example": "123456"
+          },
+          "session": {
+            "type": "string",
+            "description": "From POST /auth/signin (or the last 400 retry). Presence selects the sign-in flow."
+          },
+          "identifier": {
+            "type": "string",
+            "description": "Sign-up confirmation only: the email or phone used to sign up"
+          }
         }
       },
       "SignInResponse": {
@@ -388,6 +458,62 @@
           "idToken": { "type": "string" },
           "refreshToken": { "type": "string" },
           "user": { "$ref": "#/components/schemas/User" }
+        }
+      },
+      "SignInChallengeResponse": {
+        "type": "object",
+        "description": "Password accepted; a one-time code was sent. Send `session` back to POST /auth/verify-otp with the code.",
+        "properties": {
+          "message": {
+            "type": "string",
+            "example": "A verification code has been sent to your phone"
+          },
+          "challenge": {
+            "type": "string",
+            "enum": [
+              "OTP"
+            ]
+          },
+          "session": {
+            "type": "string",
+            "description": "Opaque. Pass back unchanged to /auth/verify-otp."
+          },
+          "channel": {
+            "type": "string",
+            "enum": [
+              "sms",
+              "email"
+            ]
+          },
+          "destination": {
+            "type": "string",
+            "example": "+1******4567"
+          },
+          "codeLength": {
+            "type": "integer",
+            "example": 6
+          },
+          "attemptsRemaining": {
+            "type": "integer",
+            "example": 3
+          }
+        }
+      },
+      "OtpRetryResponse": {
+        "type": "object",
+        "description": "Wrong code, attempts remain. Retry with this NEW session; the previous one is spent.",
+        "properties": {
+          "message": {
+            "type": "string",
+            "example": "Incorrect verification code"
+          },
+          "session": {
+            "type": "string"
+          },
+          "attemptsRemaining": {
+            "type": "integer",
+            "example": 2
+          }
         }
       },
       "User": {
