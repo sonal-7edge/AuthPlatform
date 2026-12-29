@@ -8,13 +8,16 @@ import { IDENTIFIER_TYPE, OTP_LENGTH, OTP_PURPOSE } from '../../core/constants'
 
 const RESEND_SECONDS = 60
 
-export default function OtpVerify({ flow, setFlow }) {
-  const { verifyOtp, verifyResetOtp, resendOtp, isLoading, error, clearError } = useAuth()
-  const { pendingIdentifier, identifierType, otpPurpose } = flow
+export default function OtpVerify({ flow, setFlow, onAuthenticated }) {
+  const { signIn, verifyOtp, verifyResetOtp, resendOtp, isLoading, error, clearError } = useAuth()
+  const { pendingIdentifier, identifierType, otpPurpose, challenge } = flow
+  const isSignIn = otpPurpose === OTP_PURPOSE.SIGN_IN
 
   const [digits, setDigits] = useState(() => Array(OTP_LENGTH).fill(''))
   const [countdown, setCountdown] = useState(RESEND_SECONDS)
   const [resent, setResent] = useState(false)
+  // Shown after a wrong sign-in code; null hides it.
+  const [attemptsLeft, setAttemptsLeft] = useState(null)
   const inputRefs = useRef([])
   const timerRef = useRef(null)
 
@@ -44,6 +47,24 @@ export default function OtpVerify({ flow, setFlow }) {
 
   const submitOtp = useCallback(
     async (otp) => {
+      if (isSignIn) {
+        const result = await verifyOtp({ otp, session: challenge.session })
+        if (!result.error) {
+          // Signed in. Drop the credentials held for "Resend code".
+          setFlow({ challenge: null })
+          onAuthenticated?.(result.data)
+        } else if (result.data?.session) {
+          // Wrong code: the old session is spent, retry with this one.
+          setFlow({ challenge: { ...challenge, session: result.data.session } })
+          setAttemptsLeft(result.data.attemptsRemaining ?? null)
+        } else if (result.status === 401) {
+          // Attempts used up or code expired — only a fresh code helps now.
+          setAttemptsLeft(null)
+          setCountdown(0)
+        }
+        return
+      }
+
       const payload = { identifier: pendingIdentifier, otp }
 
       if (otpPurpose === OTP_PURPOSE.PASSWORD_RESET) {
@@ -65,7 +86,7 @@ export default function OtpVerify({ flow, setFlow }) {
         })
       }
     },
-    [pendingIdentifier, otpPurpose, verifyOtp, verifyResetOtp, setFlow]
+    [isSignIn, challenge, pendingIdentifier, otpPurpose, verifyOtp, verifyResetOtp, setFlow, onAuthenticated]
   )
 
   function handleChange(index, rawValue) {
@@ -120,8 +141,15 @@ export default function OtpVerify({ flow, setFlow }) {
 
   async function handleResend() {
     setResent(false)
-    const result = await resendOtp({ identifier: pendingIdentifier })
+    // A sign-in code is reissued by signing in again, which also starts a new session.
+    const result = isSignIn
+      ? await signIn(challenge.credentials)
+      : await resendOtp({ identifier: pendingIdentifier })
     if (result.error) return
+    if (isSignIn) {
+      setFlow({ challenge: { ...result.data, credentials: challenge.credentials } })
+      setAttemptsLeft(null)
+    }
 
     setDigits(Array(OTP_LENGTH).fill(''))
     inputRefs.current[0]?.focus()
@@ -134,12 +162,12 @@ export default function OtpVerify({ flow, setFlow }) {
   const isResetFlow = otpPurpose === OTP_PURPOSE.PASSWORD_RESET
   const contactLabel = identifierType === IDENTIFIER_TYPE.PHONE ? 'phone' : 'email'
   const backScreen = isResetFlow ? AUTH_SCREENS.FORGOT_PASSWORD : AUTH_SCREENS.SIGN_IN
+  // The API masks where it sent a sign-in code, e.g. "ni******.com".
+  const sentTo = (isSignIn && challenge?.destination) || pendingIdentifier || `your ${contactLabel}`
+  const title = isResetFlow ? 'Verify to reset' : isSignIn ? 'Verify it\'s you' : 'Confirm your account'
 
   return (
-    <AuthCard
-      title={isResetFlow ? 'Verify to reset' : 'Confirm your account'}
-      subtitle={`Enter the ${OTP_LENGTH}-digit code sent to ${pendingIdentifier || `your ${contactLabel}`}`}
-    >
+    <AuthCard title={title} subtitle={`Enter the ${OTP_LENGTH}-digit code sent to ${sentTo}`}>
       <form onSubmit={handleSubmit}>
         <div className="flex gap-2 justify-between mb-5" onPaste={handlePaste}>
           {digits.map((digit, index) => (
@@ -165,6 +193,11 @@ export default function OtpVerify({ flow, setFlow }) {
 
         {resent && <Alert tone="success">A new code has been sent.</Alert>}
         <Alert tone="error">{error}</Alert>
+        {attemptsLeft !== null && (
+          <p className="-mt-2 mb-4 text-xs text-ac-muted" aria-live="polite">
+            {attemptsLeft} attempt{attemptsLeft === 1 ? '' : 's'} left
+          </p>
+        )}
 
         <Button type="submit" text="Verify" loading={isLoading} disabled={!isComplete} />
       </form>
@@ -173,7 +206,7 @@ export default function OtpVerify({ flow, setFlow }) {
         <button
           type="button"
           className="text-ac-muted hover:text-ac-fg hover:underline underline-offset-4"
-          onClick={() => setFlow({ screen: backScreen })}
+          onClick={() => setFlow({ screen: backScreen, challenge: null })}
         >
           Back
         </button>

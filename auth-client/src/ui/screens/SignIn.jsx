@@ -6,7 +6,7 @@ import PasswordField from '../components/PasswordField'
 import Button from '../components/Button'
 import Alert from '../components/Alert'
 import { AUTH_SCREENS } from '../constants'
-import { IDENTIFIER_TYPE } from '../../core/constants'
+import { IDENTIFIER_TYPE, OTP_PURPOSE } from '../../core/constants'
 import { validateIdentifier } from '../validation'
 
 export default function SignIn({ setFlow, flow, onAuthenticated }) {
@@ -34,14 +34,27 @@ export default function SignIn({ setFlow, flow, onAuthenticated }) {
     setFieldErrors({})
 
     const isEmail = identifierType === IDENTIFIER_TYPE.EMAIL
-    // Signing in authenticates directly — the client persists the bundle and
-    // the host app swaps to its own UI off `isAuthenticated`. No OTP step.
-    const result = await signIn({
+    const credentials = {
       [isEmail ? 'email' : 'phone']: form.identifier.trim(),
       password: form.password,
-    })
+    }
+    const result = await signIn(credentials)
+    if (result.error) return
 
-    if (!result.error) onAuthenticated?.(result.data)
+    if (result.data?.challenge) {
+      // Password accepted and a code was sent. Credentials ride along in
+      // memory only, so "Resend code" can sign in again — the API's way of
+      // issuing a fresh code.
+      setFlow({
+        screen: AUTH_SCREENS.OTP,
+        otpPurpose: OTP_PURPOSE.SIGN_IN,
+        pendingIdentifier: form.identifier.trim(),
+        identifierType,
+        challenge: { ...result.data, credentials },
+      })
+      return
+    }
+    onAuthenticated?.(result.data)
   }
 
   const set = (key) => (event) => {

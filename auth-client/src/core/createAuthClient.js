@@ -221,29 +221,44 @@ export function createAuthClient(config = {}) {
     return runAction(() => backend.signUp(payload))
   }
 
+  function startSession(data) {
+    persistSession(data)
+    broadcaster.post(BROADCAST_EVENTS.LOGIN)
+  }
+
   /**
-   * Signs in and persists the returned bundle. The API authenticates on
-   * credentials alone — there is no OTP step in this flow.
+   * Step one of sign-in. The API checks the password and sends a one-time
+   * code, answering
+   * `{ challenge: 'OTP', session, channel, destination, codeLength, attemptsRemaining }`.
+   * Nothing is persisted yet — finish with `verifyOtp({ otp, session })`.
+   * A backend that skips the challenge and returns tokens is signed in here.
    */
   function signIn(payload) {
     return runAction(async () => {
       const result = await backend.signIn(payload)
-      if (!result.error) {
-        persistSession(result.data)
-        broadcaster.post(BROADCAST_EVENTS.LOGIN)
-      }
+      if (!result.error && !result.data?.challenge) startSession(result.data)
       return result
     })
   }
 
   /**
-   * Confirms a newly registered account with the code sent at sign-up.
+   * Two flows on one endpoint, told apart by `session`:
    *
-   * This does NOT authenticate: the API responds with a message only, and the
-   * user signs in afterwards. Password reset uses `verifyResetOtp` instead.
+   *   { otp, session }      Sign-in step two. Persists the returned tokens.
+   *                         A wrong code resolves `{ error, status: 400, data: { session, attemptsRemaining } }`
+   *                         — retry with that NEW session; the old one is spent.
+   *                         401 means attempts ran out or the code expired: sign in again.
+   *   { identifier, otp }   Confirms a newly registered account. Does NOT
+   *                         authenticate — the user signs in afterwards.
+   *
+   * Password reset uses `verifyResetOtp` instead.
    */
   function verifyOtp(payload) {
-    return runAction(() => backend.verifyOtp(payload))
+    return runAction(async () => {
+      const result = await backend.verifyOtp(payload)
+      if (!result.error && payload?.session) startSession(result.data)
+      return result
+    })
   }
 
   function resendOtp(payload) {

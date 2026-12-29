@@ -34,7 +34,10 @@ export const IDENTIFIER_TYPE = {
 }
 
 export const OTP_PURPOSE = {
+  /** Confirming a new account after sign-up. */
   AUTH: 'auth',
+  /** The second step of sign-in: the code sent once the password checks out. */
+  SIGN_IN: 'sign-in',
   PASSWORD_RESET: 'password-reset',
 }
 
