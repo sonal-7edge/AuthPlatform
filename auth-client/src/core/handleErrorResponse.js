@@ -4,7 +4,7 @@
  * `result.error`; no try/catch required.
  *
  * @param {import('axios').AxiosError} error
- * @returns {{ error: true, message: string, status?: number, code?: string }}
+ * @returns {{ error: true, message: string, status?: number, code?: string, data?: object }}
  */
 export function handleErrorResponse(error) {
   if (error.response) {
@@ -14,6 +14,8 @@ export function handleErrorResponse(error) {
       message: body?.message || body?.error || `Request failed with status ${error.response.status}`,
       status: error.response.status,
       code: body?.code,
+      // A wrong sign-in OTP answers 400 with a fresh `session` to retry with.
+      data: body,
     }
   }
 

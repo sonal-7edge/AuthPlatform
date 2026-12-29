@@ -9,7 +9,8 @@ import { AUTH_SCREENS } from './constants'
 import { IDENTIFIER_TYPE, OTP_PURPOSE } from '../core/constants'
 
 /**
- * Drop-in pre-auth journey: sign in, sign up, OTP verification, forgot/reset
+ * Drop-in pre-auth journey: sign in (password, then a one-time code), sign up,
+ * OTP verification, forgot/reset
  * password. Renders nothing once the user is authenticated — read
  * `isAuthenticated` from useAuth() in the host app to swap to the real app,
  * or pass `onAuthenticated` to be notified the moment sign-in completes.
@@ -26,6 +27,8 @@ export default function AuthFlow({ initialScreen = AUTH_SCREENS.SIGN_IN, onAuthe
     identifierType: IDENTIFIER_TYPE.EMAIL,
     otpPurpose: OTP_PURPOSE.AUTH,
     resetToken: null,
+    // Sign-in OTP challenge: { session, destination, credentials }.
+    challenge: null,
     notice: null,
   })
 
